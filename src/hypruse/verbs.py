@@ -683,7 +683,7 @@ def _render_desktop(snap: dict[str, Any]) -> str:
 
 
 def main(argv: list[str]) -> int:
-    if argv and argv[0] in ("journal", "replay", "skill"):
+    if argv and argv[0] in ("journal", "replay", "skill", "overlay"):
         # these parse their own flags (argparse's REMAINDER would reject a
         # leading --flag before ever handing it over)
         from hypruse import cli  # looked up at call time: tests swap these in
@@ -692,6 +692,8 @@ def main(argv: list[str]) -> int:
             return cli.journal_cmd(argv[1:])
         if argv[0] == "replay":
             return cli.replay(argv[1:])
+        if argv[0] == "overlay":
+            return cli.overlay_cmd(argv[1:])
         from hypruse import skill
 
         return skill.main(argv[1:])

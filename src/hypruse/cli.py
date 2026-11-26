@@ -250,6 +250,41 @@ def _skill_note() -> tuple[bool, str]:
     return True, "agent skill not installed (hypruse skill install, for shell-driven agents)"
 
 
+def _overlay_note() -> tuple[bool, str]:
+    from hypruse import overlay
+
+    if not overlay.enabled():
+        return True, "disabled (set HYPRUSE_OVERLAY=1 to enable)"
+    binary = overlay.find_binary()
+    sock = overlay.socket_path()
+    if not binary:
+        return True, "hypruse-overlay binary not found (cursor HUD disabled)"
+    running = "running" if (sock is not None and sock.exists()) else "on-demand"
+    return True, f"{binary} ({running})"
+
+
+def overlay_cmd(argv: list[str]) -> int:
+    from hypruse import overlay
+
+    sub = argv[0] if argv else "status"
+    if sub in ("-h", "--help"):
+        print("usage: hypruse overlay [status|demo]")
+        return 0
+    if sub == "demo":
+        binary = overlay.find_binary()
+        if not binary:
+            print("hypruse: error: hypruse-overlay binary not found", file=sys.stderr)
+            return 1
+        return subprocess.run([binary, "--demo"]).returncode
+    if sub == "status":
+        ok, detail = _overlay_note()
+        print(f"overlay: {'ok' if ok else 'unavailable'} — {detail}")
+        return 0
+    print(f"hypruse: usage: unknown overlay subcommand {sub!r} (expected status|demo)",
+          file=sys.stderr)
+    return 2
+
+
 CHECKS = (
     ("dependencies", _check_deps),
     ("session", _check_session),
@@ -260,6 +295,7 @@ CHECKS = (
     ("accessibility", _check_accessibility),
     ("mode", _mode_note),
     ("skill", _skill_note),
+    ("overlay", _overlay_note),
 )
 
 
@@ -908,6 +944,7 @@ For the owner:
   replay         re-issue a journal's actions through the same guards;
                  prints the plan and stops unless --execute is given
   skill          path | install [--agent NAME] [--copy] | uninstall
+  overlay        status | demo   (visual Wayland cursor & activity HUD)
   serve          the MCP stdio server, explicitly
   --version
 """

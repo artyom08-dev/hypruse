@@ -9,7 +9,7 @@ test that wants the interesting state opts in explicitly.
 
 import pytest
 
-from hypruse import a11y, dbuswire, hyprctl, journal, server, trust
+from hypruse import a11y, dbuswire, hyprctl, journal, overlay, server, trust
 
 
 @pytest.fixture(autouse=True)
@@ -33,6 +33,21 @@ def no_ambient_journal(monkeypatch):
     # and a verb switches the content blocks to the plain kind for the rest
     # of the process; the MCP-facing tests must keep seeing the real types
     monkeypatch.setattr(server, "_plain_blocks", False)
+
+
+@pytest.fixture(autouse=True)
+def no_ambient_overlay(monkeypatch):
+    monkeypatch.setenv("HYPRUSE_OVERLAY", "0")
+    for var in (
+        "HYPRUSE_AGENT",
+        "HYPRUSE_OVERLAY_HIDE_TEXT",
+        "HYPRUSE_OVERLAY_GLIDE_MS",
+        "HYPRUSE_OVERLAY_BIN",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    overlay.reset_state()
+    yield
+    overlay.reset_state()
 
 
 @pytest.fixture(autouse=True)

@@ -24,7 +24,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from hypruse import __version__, a11y, events, hyprctl, journal, keymap, safety, session, trust
+from hypruse import __version__, a11y, events, hyprctl, journal, keymap, overlay, safety, session, trust
 from hypruse import background as bg
 from hypruse import clipboard as clip
 from hypruse import input as hinput
@@ -254,6 +254,14 @@ def desktop() -> dict[str, Any]:
     can see: it may be transparent or dormant, so screenshot when
     visibility matters. Call first; act on the addresses it returns."""
     snap = hyprctl.snapshot()
+    if overlay.enabled():
+        n_win = len(snap.get("windows", []))
+        overlay.notify(
+            "desktop",
+            state="reading",
+            label=overlay.desktop_label(n_win),
+            rect=overlay.focused_monitor_rect(snap),
+        )
     # under HYPRUSE_STRICT a seat that moved without hypruse blocks every
     # acting tool until the agent re-observes; this read IS that
     # re-observation, so it re-arms the guard (as its error advises)
@@ -346,7 +354,27 @@ def screenshot(
     PNG for pixel-exact work. Before clicking a small control, follow with
     `zoom` at the estimated point."""
     safety.touch("screenshot")
-    return _deliver_capture(window, region, scale=scale, stable=stable, lossless=lossless)
+    res = _deliver_capture(window, region, scale=scale, stable=stable, lossless=lossless)
+    if overlay.enabled():
+        cap_rect = None
+        cap_class = ""
+        with contextlib.suppress(Exception):
+            if res:
+                last = res[-1]
+                raw_meta = last.get("text") if isinstance(last, dict) else getattr(last, "text", None)
+                if isinstance(raw_meta, str):
+                    meta = json.loads(raw_meta)
+                    geom = meta.get("geometry")
+                    if isinstance(geom, list) and len(geom) == 4:
+                        cap_rect = geom
+                    cap_class = str(meta.get("class") or "")
+        overlay.notify(
+            "screenshot",
+            state="reading",
+            label=overlay.screenshot_label(window=window, region=region, app_class=cap_class),
+            rect=cap_rect,
+        )
+    return res
 
 
 @journal.journaled("observe")
@@ -368,12 +396,22 @@ def zoom(
     the frame to settle first; `lossless=true` returns PNG."""
     safety.touch("zoom")
     rx, ry, rw, rh = shot.zoom_region(x, y, size, window)
-    return _deliver_capture(
+    res = _deliver_capture(
         region=f"{rx},{ry},{rw}x{rh}",
         lossless=lossless,
         extra={"target": "zoom", "point": [x, y]},
         stable=stable,
     )
+    if overlay.enabled():
+        overlay.notify(
+            "zoom",
+            state="reading",
+            label="Приближаю область" if overlay.is_russian() else "Zooming in",
+            x=x,
+            y=y,
+            rect=[rx, ry, rw, rh],
+        )
+    return res
 
 
 def _resolve_window(window: str) -> dict[str, Any]:
@@ -496,11 +534,14 @@ def _ui_read(
         for key in ("value", "percent", "checked", "action"):  # only where it applies
             if key in e:
                 item[key] = e[key]
-        if handles and exact is not None:  # what a background press needs
-            item["_svc"], item["_path"] = e["svc"], e["path"]
-            item["_field"] = bool(e.get("field"))
-        elif handles:  # another window of the app could own this control
-            item["_unsure"] = True
+        if handles:
+            if ew > 0 and eh > 0:
+                item["_rect"] = [ax + ex, ay + ey, ew, eh]
+            if exact is not None:
+                item["_svc"], item["_path"] = e["svc"], e["path"]
+                item["_field"] = bool(e.get("field"))
+            else:
+                item["_unsure"] = True
         out.append(item)
     # a name filter reads the same elements, so it is no way past the cut
     cut = (f"it stopped after reading {a11y.WALK_BUDGET} elements of a large tree, so "
@@ -543,6 +584,18 @@ def ui(window: str = "", name: str = "", actionable: bool = True) -> list[Any] |
     safety.touch("ui")
     view = _with_hidden_note(window, _ui_read(window, name, actionable))
     trust.remember_seat()  # a fresh read re-arms the strict seat guard
+    if overlay.enabled():
+        count = sum(1 for item in view if isinstance(item, dict) and "role" in item) if isinstance(view, list) else 0
+        ui_rect = None
+        ui_class = ""
+        with contextlib.suppress(Exception):
+            ui_client = _resolve_window(window)
+            ui_rect = overlay.window_rect(ui_client)
+            ui_class = str(ui_client.get("class") or "")
+        if ui_rect is None:
+            with contextlib.suppress(Exception):
+                ui_rect = overlay.focused_monitor_rect({"monitors": hyprctl.query("monitors")})
+        overlay.notify("ui", state="reading", label=overlay.ui_label(ui_class, count), rect=ui_rect)
     return view
 
 
@@ -681,6 +734,8 @@ def marks(window: str = "", name: str = "") -> list[Any] | str:
         legend.append({"mark": i, **{k: v for k, v in e.items() if not k.startswith("_")}})
         stored[i] = {"dx": e["x"] - ax, "dy": e["y"] - ay,
                      "label": f"{e['role']} {e['name']!r}", "role": e["role"]}
+        if "_rect" in e:
+            stored[i]["rect"] = e["_rect"]
         if "_svc" in e:  # a background press needs the control itself, not its point
             stored[i]["svc"], stored[i]["path"] = e["_svc"], e["_path"]
             stored[i]["field"] = e.get("_field", False)
@@ -702,6 +757,14 @@ def marks(window: str = "", name: str = "") -> list[Any] | str:
     legend_text = _text(json.dumps({"legend": legend, "hint": hint}),
     )
     marked = _draw_marks(data, meta["format"], points)
+    if overlay.enabled():
+        overlay.notify(
+            "marks",
+            state="reading",
+            label=overlay.marks_label(str(client.get("class") or ""), len(points)),
+            rect=overlay.window_rect(client),
+            points=[[e["x"], e["y"]] for e in elements[:16]],
+        )
     if marked is None:
         return [
             _text("ImageMagick not found, returning the legend only (its "
@@ -906,6 +969,7 @@ def pointer(
             raise ValueError("move needs x and y")
         plan = f"move the cursor to ({x:.0f}, {y:.0f})"
         if not dry:
+            overlay.notify("move", state="acting", label=overlay.pointer_label("move"), x=x, y=y)
             hinput.move(x, y)
     elif action == "click":
         hinput.check_button(button)
@@ -914,6 +978,18 @@ def pointer(
         note = note or _layer_note(x, y)
         plan = f"{'double-' if double else ''}click {button} at {_at(x, y)}"
         if not dry:
+            ox, oy = x, y
+            if (ox is None or oy is None) and overlay.enabled():
+                with contextlib.suppress(Exception):
+                    ox, oy = hyprctl.cursor_pos()
+            overlay.notify(
+                "double_click" if double else "click",
+                state="acting",
+                label=overlay.pointer_label("click", button=button, double=double),
+                x=ox,
+                y=oy,
+                double=double,
+            )
             hinput.click(x, y, button=button, double=double)
     elif action == "drag":
         if None in (x, y, to_x, to_y):
@@ -924,6 +1000,15 @@ def pointer(
         note = note or _layer_note(x, y)
         plan = f"drag {button} from {_at(x, y)} to {_at(to_x, to_y)}"
         if not dry:
+            overlay.notify(
+                "drag",
+                state="acting",
+                label=overlay.pointer_label("drag"),
+                from_x=x,
+                from_y=y,
+                x=to_x,
+                y=to_y,
+            )
             hinput.drag(x, y, to_x, to_y, button=button)  # type: ignore[arg-type]
     elif action == "scroll":
         hinput.check_scroll(scroll_dy, scroll_dx)
@@ -932,6 +1017,18 @@ def pointer(
         note = note or _layer_note(x, y)
         plan = f"scroll dy={scroll_dy:g} dx={scroll_dx:g} at {_at(x, y)}"
         if not dry:
+            ox, oy = x, y
+            if (ox is None or oy is None) and overlay.enabled():
+                with contextlib.suppress(Exception):
+                    ox, oy = hyprctl.cursor_pos()
+            overlay.notify(
+                "scroll",
+                state="acting",
+                label=overlay.scroll_label(scroll_dx, scroll_dy),
+                x=ox,
+                y=oy,
+                scroll=[scroll_dx, scroll_dy],
+            )
             hinput.scroll(dy=scroll_dy, dx=scroll_dx, x=x, y=y)
     else:
         raise ValueError(f"unknown action {action!r}: move|click|drag|scroll")
@@ -1031,9 +1128,19 @@ def keyboard(
         hyprctl.dispatch("focuswindow", addr_str)
         time.sleep(0.05)  # let keyboard focus settle before typing into it
     if action == "type":
+        if overlay.enabled():
+            overlay.notify("type", state="acting", label=overlay.keyboard_label("type"), text=text)
         hinput.type_text(text)
         trust.remember_seat()
         return _acted(f"typed {len(text)} characters{into}{note}", then)
+    if overlay.enabled():
+        formatted_keys = overlay.format_keys(keys)
+        overlay.notify(
+            "key",
+            state="acting",
+            label=overlay.keyboard_label("key", formatted_keys),
+            keys=formatted_keys,
+        )
     hinput.key_combo(keys)
     trust.remember_seat()
     return _acted(f"pressed {keys}{into}{note}", then)
@@ -1107,7 +1214,8 @@ def click_ui(
         x, y = client["at"][0] + item["dx"], client["at"][1] + item["dy"]
         desc = f"mark {mark} ({item['label']})"
         control = {"_svc": item.get("svc"), "_path": item.get("path"),
-                   "role": item.get("role", ""), "_unsure": item.get("unsure", False)}
+                   "role": item.get("role", ""), "_unsure": item.get("unsure", False),
+                   "_rect": item.get("rect")}
         if "field" in item:
             control["_field"] = item["field"]
     else:
@@ -1133,6 +1241,8 @@ def click_ui(
         x, y = e["x"], e["y"]
         desc = f"{e['role']} {e['name']!r}"
         control = e
+    control.setdefault("_x", x)
+    control.setdefault("_y", y)
     if bg.decide(client["address"] == _active_address(), background):
         if button != "left" or double:
             # the accessibility action is the control's primary one
@@ -1171,6 +1281,15 @@ def click_ui(
         )
     trust.guard_covering_layer(x, y, allow_auth)
     trust.check_click_point(now, x, y, allow_auth, focused=True)
+    overlay.notify(
+        "click_ui",
+        state="acting",
+        label=overlay.click_label(control, desc, double=double),
+        x=x,
+        y=y,
+        rect=control.get("_rect") or [x - 36, y - 16, 72, 32],
+        double=double,
+    )
     hinput.click(x, y, button=button, double=double)
     trust.remember_seat()
     # observe the CLICKED window, not whatever holds focus after the click
@@ -1305,6 +1424,16 @@ def _keyboard_in_background(
                 "(the window may have closed)") from None
     untouched, warning = _seat_report(seat)
     paren = " (the human's focus untouched)" if untouched else ""
+    if overlay.enabled():
+        formatted = overlay.format_keys(keys) if action == "key" else None
+        overlay.notify(
+            action,
+            state="background",
+            label=overlay.bg_keyboard_label(action, cls=cls, keys=keys, formatted=formatted),
+            text=text if action == "type" else None,
+            keys=formatted,
+            background=True,
+        )
     # keys land on whatever control the app has focused, which in a hidden
     # window is not the field text went into through accessibility
     return _acted(f"sent {what} to {addr} ({cls}) with sendshortcut, to the control the app "
@@ -1380,6 +1509,21 @@ def _click_in_background(
     ok = a11y.grab_focus(bus, svc, path) if is_text else a11y.do_action(bus, svc, path)
     if not ok:
         bg.refuse("the app did not accept the accessibility action")
+    if overlay.enabled():
+        bx = control.get("_x")
+        by = control.get("_y")
+        brect = control.get("_rect") or (
+            [bx - 36, by - 16, 72, 32] if bx is not None and by is not None else None
+        )
+        overlay.notify(
+            "click_ui",
+            state="background",
+            label=overlay.bg_click_label(cls, control, desc),
+            x=bx,
+            y=by,
+            rect=brect,
+            background=True,
+        )
     time.sleep(0.05)  # let the app apply it before reading back
     verb = "focused" if is_text or focus_only else "pressed"
     untouched, warning = _seat_report(seat)
@@ -1636,6 +1780,23 @@ def hypr(action: str, target: str = "", workspace: str = "", then: str = "none")
         hyprctl.dispatch("togglefloating", *args)
         msg = "floating toggled"
     trust.remember_seat()  # our own focus/workspace change re-baselines the seat
+    if overlay.enabled():
+        hypr_rect = None
+        app_cls = ""
+        if action in ("focus_window", "fullscreen", "toggle_floating"):
+            with contextlib.suppress(Exception):
+                win_c = _resolve_window(target) if target else _active_client()
+                hypr_rect = overlay.window_rect(win_c)
+                app_cls = str((win_c or {}).get("class") or "")
+        if hypr_rect is None:
+            with contextlib.suppress(Exception):
+                hypr_rect = overlay.focused_monitor_rect({"monitors": hyprctl.query("monitors")})
+        overlay.notify(
+            "hypr",
+            state="acting",
+            label=overlay.hypr_label(action, workspace=workspace, app_class=app_cls),
+            rect=hypr_rect,
+        )
     return _acted(msg, then)
 
 
@@ -1865,6 +2026,15 @@ def launch(
         # last action is the human's, for the guard to see. Off mode keeps
         # 0.12's behaviour.
         trust.remember_seat()
+    if overlay.enabled():
+        is_bg = bool(rule and not took)
+        overlay.notify(
+            "launch",
+            state="background" if is_bg else "acting",
+            label=overlay.launch_label(str(win.get("class") or command[0]), background=is_bg),
+            rect=overlay.window_rect(win),
+            background=is_bg,
+        )
     return result
 
 
@@ -1982,6 +2152,15 @@ def use_bind(combo: str, then: str = "none") -> list[Any] | str:
         return _acted(f"{_DRY} run {bind['combo']}: {action} {arg}".rstrip(), then)
     hyprctl.dispatch(action, *([arg] if arg else []))
     trust.remember_seat()  # the bind may have moved focus/workspace on our behalf
+    if overlay.enabled():
+        formatted = overlay.format_keys(bind["combo"])
+        prefix = "Хоткей" if overlay.is_russian() else "Bind"
+        overlay.notify(
+            "use_bind",
+            state="acting",
+            label=f"{prefix} · {' + '.join(formatted)}",
+            keys=formatted,
+        )
     return _acted(f"ran {bind['combo']}: {action} {arg}".rstrip(), then)
 
 
@@ -2119,6 +2298,11 @@ def wait_for(event: str, match: str = "", timeout_s: float = 10) -> dict[str, An
         return already
 
     matcher = _event_matcher(needle)
+    overlay.notify(
+        "wait_for",
+        state="waiting",
+        label=overlay.wait_label(event, match),
+    )
     try:
         with events.EventStream() as stream:
             hit = stream.wait_for(names, matcher, timeout_s)
@@ -2126,6 +2310,11 @@ def wait_for(event: str, match: str = "", timeout_s: float = 10) -> dict[str, An
         return f"event socket unavailable: {exc}"
     if hit is None:
         return f"timeout: no matching {event} event within {timeout_s:.0f}s"
+    overlay.notify(
+        "wait_for",
+        state="done",
+        label="Событие произошло" if overlay.is_russian() else "Event ready",
+    )
     return {"event": hit[0], **hit[1]}
 
 
